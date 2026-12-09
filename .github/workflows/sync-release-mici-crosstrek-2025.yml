@@ -1,0 +1,162 @@
+name: Sync sunnypilot MICI Crosstrek source branch
+
+on:
+  push:
+    branches: [master]
+    paths: [.github/workflows/sync-release-mici-crosstrek-2025.yml]
+  schedule:
+    - cron: "47 */6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: sync-release-mici-crosstrek-2025
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    if: github.repository == 'jgerega107/sunnypilot' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      TARGET_BRANCH: release-mici-crosstrek-2025
+      GIT_LFS_SKIP_SMUDGE: '1'
+    steps:
+      - name: Check out the Crosstrek source branch
+        uses: actions/checkout@v7
+        with:
+          ref: release-mici-crosstrek-2025
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Replay the fork on the source for release-mici
+        id: sync
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/sunnypilot/sunnypilot.git
+          git fetch --no-tags --filter=blob:none upstream \
+            '+refs/heads/release-mici:refs/remotes/upstream/release-mici'
+
+          read_version() {
+            git show "$1:sunnypilot/common/version.h" | \
+              sed -nE 's/^#define SUNNYPILOT_VERSION "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p'
+          }
+
+          published_version="$(read_version refs/remotes/upstream/release-mici)"
+          current_version="$(read_version HEAD)"
+          test -n "$published_version"
+          test -n "$current_version"
+          before="$(git rev-parse HEAD)"
+          fork_opendbc="$(git rev-parse HEAD:opendbc_repo)"
+          {
+            echo "before=$before"
+            echo "opendbc=$fork_opendbc"
+            echo "changed=false"
+          } >> "$GITHUB_OUTPUT"
+
+          if [[ "$published_version" != "$current_version" && \
+            "$(printf '%s\n' "$published_version" "$current_version" | sort -V | head -1)" == "$published_version" ]]; then
+            echo "Skipping an older MICI release ($published_version, currently $current_version)"
+            exit 0
+          fi
+
+          # release-mici is prebuilt. Replay onto the tag with the buildable sources.
+          release_tag="v$published_version"
+          git fetch --no-tags --filter=blob:none upstream "refs/tags/$release_tag:refs/sync/mici-source"
+          source="$(git rev-parse 'refs/sync/mici-source^{commit}')"
+          test "$(read_version "$source")" = "$published_version"
+          test "$(git ls-tree "$source" -- opendbc_repo | cut -d' ' -f1)" = 160000
+          test -z "$(git ls-tree "$source" -- prebuilt)"
+          echo "release-mici $release_tag uses source $source"
+
+          if git merge-base --is-ancestor "$source" HEAD; then
+            echo "Crosstrek already uses this source release"
+            exit 0
+          fi
+
+          base="$(git merge-base HEAD "$source")"
+          test -z "$(git rev-list --merges "$base..HEAD")"
+          while IFS= read -r path; do
+            case "$path" in
+              .gitmodules|opendbc_repo|.github/workflows/*) ;;
+              *) echo "::error::Fork change requires review: $path"; exit 1 ;;
+            esac
+          done < <(git log --format= --name-only "$base..HEAD" | sed '/^$/d' | sort -u)
+
+          # Preserve the tested fork pin until it includes the new upstream dependency.
+          required_opendbc="$(git rev-parse "$source:opendbc_repo")"
+          if [[ "$required_opendbc" != "$fork_opendbc" ]]; then
+            check="$(mktemp -d)"
+            git init --quiet --bare "$check"
+            git -C "$check" fetch --no-tags --filter=blob:none \
+              https://github.com/jgerega107/opendbc.git "$fork_opendbc"
+            git -C "$check" fetch --no-tags --filter=blob:none \
+              https://github.com/sunnypilot/opendbc.git "$required_opendbc"
+            if ! git -C "$check" merge-base --is-ancestor "$required_opendbc" "$fork_opendbc"; then
+              echo "::error::Port the Crosstrek OpenDBC changes onto $required_opendbc before updating $TARGET_BRANCH"
+              exit 1
+            fi
+          fi
+
+          # Resolve only the expected gitlink conflict. Leave other conflicts for review.
+          if ! GIT_EDITOR=true git rebase --onto "$source" "$base"; then
+            while [[ -d .git/rebase-merge || -d .git/rebase-apply ]]; do
+              mapfile -t conflicts < <(git diff --name-only --diff-filter=U)
+              if [[ "${#conflicts[@]}" != 1 || "${conflicts[0]}" != opendbc_repo ]]; then
+                echo "::error::Crosstrek rebase needs manual conflict resolution"
+                exit 1
+              fi
+              git update-index --cacheinfo "160000,$fork_opendbc,opendbc_repo"
+              GIT_EDITOR=true git rebase --continue || \
+                [[ -d .git/rebase-merge || -d .git/rebase-apply ]]
+            done
+          fi
+
+          git merge-base --is-ancestor "$source" HEAD
+          test "$(git rev-parse HEAD:opendbc_repo)" = "$fork_opendbc"
+          test "$(git config -f .gitmodules --get submodule.opendbc.url)" = https://github.com/jgerega107/opendbc.git
+          git diff --check "$source" HEAD
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python for safety verification
+        if: steps.sync.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        uses: actions/setup-python@v6
+        with:
+          python-version-file: .python-version
+
+      - name: Test Subaru safety and build Panda H7 firmware
+        if: steps.sync.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          OPENDBC: ${{ steps.sync.outputs.opendbc }}
+        run: |
+          set -euo pipefail
+          test ! -e prebuilt
+          git submodule update --init --depth=1 -- opendbc_repo panda
+          test "$(git -C opendbc_repo rev-parse HEAD)" = "$OPENDBC"
+          python -m pip install './opendbc_repo[testing]' pytest scons \
+            'gcc-arm-none-eabi @ git+https://github.com/commaai/dependencies.git@release-gcc-arm-none-eabi#subdirectory=gcc-arm-none-eabi'
+          export PYTHONPATH="$PWD/opendbc_repo"
+          (
+            cd opendbc_repo
+            python -m pytest -c pyproject.toml --confcutdir=. -q \
+              opendbc/car/subaru/tests opendbc/safety/tests/test_subaru.py opendbc/safety/tests/test_subaru_preglobal.py
+          )
+          scons -C panda -Q -j 2 board/obj/panda_h7.bin.signed
+          test -s panda/board/obj/panda_h7.bin.signed
+
+      - name: Publish verified source branch
+        if: steps.sync.outputs.changed == 'true'
+        shell: bash
+        env:
+          BEFORE: ${{ steps.sync.outputs.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            push --force-with-lease="refs/heads/$TARGET_BRANCH:$BEFORE" origin "HEAD:refs/heads/$TARGET_BRANCH"
